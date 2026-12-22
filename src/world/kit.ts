@@ -235,6 +235,26 @@ const applyLamps = (geometry: THREE.BufferGeometry, toWorld: THREE.Matrix4, lamp
   geometry.setAttribute("aLamp", new THREE.BufferAttribute(light, 3));
 };
 
+/** Valeurs maximales representables une fois les attributs compresses (voir le shader). */
+export const GLOW_RANGE = 2.5;
+export const LAMP_RANGE = 8;
+
+/** Range les attributs sur 8 ou 16 bits : deux fois moins de memoire a lire pour la carte graphique. */
+const compress = (geometry: THREE.BufferGeometry) => {
+  const pack = (name: string, size: number, output: Int8Array | Uint8Array | Uint16Array, max: number, divide: number) => {
+    const source = geometry.attributes[name];
+    for (let i = 0; i < source.count; i++)
+      for (let k = 0; k < source.itemSize; k++)
+        output[i * size + k] = Math.round(Math.max(-1, Math.min(1, source.getComponent(i, k) / divide)) * max);
+    geometry.setAttribute(name, new THREE.BufferAttribute(output, size, true));
+  };
+  const count = geometry.attributes.position.count;
+  pack("normal", 4, new Int8Array(count * 4), 127, 1);
+  pack("color", 4, new Uint16Array(count * 4).fill(65535), 65535, 1);
+  pack("aLamp", 4, new Uint16Array(count * 4), 65535, LAMP_RANGE);
+  pack("aGlow", 4, new Uint8Array(count * 4), 255, GLOW_RANGE);
+};
+
 /**
  * Remplace tous les petits objets de `root` par un seul maillage.
  * Les sous-groupes animes sont fusionnes a part et continuent de bouger.
@@ -259,8 +279,10 @@ export const bake = (
     const color = o.userData.paint as Paint | undefined;
     if (o instanceof THREE.Mesh && (color || o.userData.painted)) {
       const source = o.geometry as THREE.BufferGeometry;
-      const g = source.index ? source.toNonIndexed() : source.clone();
+      const g = source.clone();
       g.deleteAttribute("uv");
+      // Toutes les formes doivent etre indexees pour partager leurs sommets une fois fusionnees.
+      if (!g.index) g.setIndex(Array.from({ length: g.attributes.position.count }, (_, i) => i));
       g.applyMatrix4(new THREE.Matrix4().multiplyMatrices(inverse, o.matrixWorld));
       const count = g.attributes.position.count;
       if (color) {
@@ -285,10 +307,29 @@ export const bake = (
     const merged = mergeGeometries(parts);
     parts.forEach((g) => g.dispose());
     applyLamps(merged, root.matrixWorld, lamps);
+    compress(merged);
     const mesh = new THREE.Mesh(merged, material);
     mesh.castShadow = castShadow;
     mesh.receiveShadow = true;
     root.add(mesh);
   }
   moving.forEach((o) => bake(o, material, lamps, castShadow));
+};
+
+/** Libere la memoire graphique d'un objet et de tout ce qu'il contient. */
+export const disposeTree = (root: THREE.Object3D) =>
+  root.traverse((o) => {
+    if (!(o instanceof THREE.Mesh || o instanceof THREE.Points)) return;
+    o.geometry.dispose();
+    for (const material of [o.material].flat() as THREE.Material[]) {
+      (material as THREE.MeshBasicMaterial).map?.dispose();
+      material.dispose();
+    }
+  });
+
+/** Retire les groupes vides laisses par la fusion : autant d'objets en moins a parcourir a chaque image. */
+export const prune = (root: THREE.Object3D) => {
+  [...root.children].forEach(prune);
+  const empty = root.children.length === 0 && !(root instanceof THREE.Mesh || root instanceof THREE.Points);
+  if (empty && root.parent) root.removeFromParent();
 };

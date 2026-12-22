@@ -21,14 +21,14 @@ export function ProjectDialog({ project, onClose }: { project: Project; onClose:
       }}
       onClick={(event) => event.target === dialog.current && onClose()}
     >
+      <header>
+        <div>
+          <small>{project.year}</small>
+          <h1 id="project-title">{project.name}</h1>
+        </div>
+        <button type="button" className="button" onClick={onClose}>Fermer</button>
+      </header>
       <div className="project-body">
-        <header>
-          <div>
-            <small>{project.year}</small>
-            <h1 id="project-title">{project.name}</h1>
-          </div>
-          <button type="button" className="button" onClick={onClose}>Fermer</button>
-        </header>
         <p>{project.summary}</p>
         <ul className="details">{project.details.map((d) => <li key={d}>{d}</li>)}</ul>
         {project.pictures.length > 0 && (

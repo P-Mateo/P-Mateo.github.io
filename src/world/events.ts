@@ -8,7 +8,7 @@
  */
 import * as THREE from "three";
 import {
-  PI, add, animated, bake, ball, box, cone, cylinder, extrude, group, mix, paint, rope, torus,
+  PI, add, animated, bake, ball, box, cone, cylinder, disposeTree, extrude, group, mix, paint, rope, torus,
 } from "./kit";
 import { balloon, mushroom } from "./props";
 import { shared } from "./atmosphere";
@@ -393,15 +393,30 @@ export class SurpriseDirector {
     return fresh[Math.floor(Math.random() * fresh.length)];
   }
 
+  private actorFor(surprise: Surprise) {
+    let actor = this.actors.get(surprise.id);
+    if (!actor) {
+      actor = surprise.build(this.material);
+      this.actors.set(surprise.id, actor);
+    }
+    return actor;
+  }
+
+  /** Construit un modele de plus pendant un temps mort. Renvoie `null` quand tout est pret. */
+  prepareNext(): THREE.Object3D | null {
+    const next = SURPRISES.find((s) => !this.actors.has(s.id));
+    return next ? this.actorFor(next).object : null;
+  }
+
+  dispose() {
+    this.actors.forEach(({ object }) => disposeTree(object));
+  }
+
   play(id: string, direction: 1 | -1 = 1) {
     const surprise = SURPRISES.find((s) => s.id === id);
     if (!surprise) return;
     this.stop();
-    let actor = this.actors.get(id);
-    if (!actor) {
-      actor = surprise.build(this.material);
-      this.actors.set(id, actor);
-    }
+    const actor = this.actorFor(surprise);
     this.current = { surprise, actor, elapsed: 0, direction };
     this.recent = [...this.recent, id].slice(-4);
   }

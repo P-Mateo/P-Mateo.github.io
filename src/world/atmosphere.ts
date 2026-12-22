@@ -1,6 +1,6 @@
 /** Materiaux partages, ciel, nuages, halos et lucioles. Tout reagit a `night` (0 = jour, 1 = nuit). */
 import * as THREE from "three";
-import { ball, pick, range, type Halo } from "./kit";
+import { GLOW_RANGE, LAMP_RANGE, ball, pick, range, type Halo } from "./kit";
 
 export const shared = {
   night: { value: 0 },
@@ -10,18 +10,18 @@ export const shared = {
 };
 
 /** Materiau unique du decor : couleur, lueur propre et lumiere des lampes par sommet. */
-export const createWorldMaterial = () => {
-  const material = new THREE.MeshStandardMaterial({ vertexColors: true, flatShading: true, roughness: 0.88, side: THREE.DoubleSide });
+export const createWorldMaterial = (side: THREE.Side = THREE.FrontSide) => {
+  const material = new THREE.MeshLambertMaterial({ vertexColors: true, flatShading: true, side });
   material.onBeforeCompile = (shader) => {
     shader.uniforms.uNight = shared.night;
     shader.vertexShader = shader.vertexShader
       .replace("#include <common>", "#include <common>\nattribute float aGlow;\nattribute vec3 aLamp;\nvarying float vGlow;\nvarying vec3 vLamp;")
-      .replace("#include <begin_vertex>", "#include <begin_vertex>\nvGlow = aGlow;\nvLamp = aLamp;");
+      .replace("#include <begin_vertex>", `#include <begin_vertex>\nvGlow = aGlow * ${GLOW_RANGE.toFixed(1)};\nvLamp = aLamp * ${LAMP_RANGE.toFixed(1)};`);
     shader.fragmentShader = shader.fragmentShader
       .replace("#include <common>", "#include <common>\nuniform float uNight;\nvarying float vGlow;\nvarying vec3 vLamp;")
       .replace(
         "#include <emissivemap_fragment>",
-        "#include <emissivemap_fragment>\ntotalEmissiveRadiance += vColor * (vGlow * mix(0.32, 1.05, uNight) + vLamp * 0.62 * uNight);",
+        "#include <emissivemap_fragment>\ntotalEmissiveRadiance += vColor.rgb * (vGlow * mix(0.32, 1.05, uNight) + vLamp * 0.62 * uNight);",
       );
   };
   return material;
@@ -92,13 +92,13 @@ export const createSky = () => {
   });
   const sky = new THREE.Mesh(new THREE.SphereGeometry(300, 48, 32), material);
   sky.frustumCulled = false;
-  sky.renderOrder = -1;
+  sky.renderOrder = 10; // dessine en dernier : seuls les pixels encore visibles sont calcules
   return sky;
 };
 
 /** Mer de nuages, en un seul objet instancie. */
 export const createClouds = (light: boolean) => {
-  const material = new THREE.MeshStandardMaterial({ color: "#ffd3c8", roughness: 1, emissive: "#e0688a", emissiveIntensity: 0.24 });
+  const material = new THREE.MeshLambertMaterial({ color: "#ffd3c8", emissive: "#e0688a", emissiveIntensity: 0.24 });
   const puffs: THREE.Matrix4[] = [];
   const cloud = (x: number, y: number, z: number, s: number) => {
     const count = light ? 8 : 13;
@@ -120,10 +120,23 @@ export const createClouds = (light: boolean) => {
     cloud(range(-width, width), -14.5 - range(0, 2), z, range(1.8, 3.8));
   }
   ([[-17, -3.8, -6, 0.9], [-31, 8, -40, 2], [33, 12, -48, 2], [-13, 15, -56, 1.5]] as const).forEach(([x, y, z, s]) => cloud(x, y, z, s));
-  const mesh = new THREE.InstancedMesh(ball(1, light ? 2 : 3), material, puffs.length);
-  puffs.forEach((m, i) => mesh.setMatrixAt(i, m));
-  mesh.frustumCulled = false;
-  return { mesh, material };
+  // Du plus proche au plus lointain, pour ne pas peindre ce qui sera cache,
+  // et avec des spheres plus simples au loin.
+  const depth = (m: THREE.Matrix4) => m.elements[14];
+  puffs.sort((a, b) => depth(b) - depth(a));
+  const group = new THREE.Group();
+  const layer = (from: number, to: number, detail: number) => {
+    const part = puffs.filter((m) => depth(m) <= from && depth(m) > to);
+    const mesh = new THREE.InstancedMesh(ball(1, detail), material, part.length);
+    part.forEach((m, i) => mesh.setMatrixAt(i, m));
+    mesh.frustumCulled = false;
+    mesh.renderOrder = 5;
+    group.add(mesh);
+  };
+  layer(Infinity, -14, light ? 2 : 3);
+  layer(-14, -40, 2);
+  layer(-40, -Infinity, 1);
+  return { group, material };
 };
 
 const pointShader = (moving: boolean) => ({

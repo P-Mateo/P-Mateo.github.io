@@ -25,6 +25,7 @@ npm run dev
 | Le décor des îles | `src/world/archipelago.ts` |
 | Les surprises du ciel et leur fréquence | `src/world/events.ts` |
 | Le ciel, l'eau, les nuages | `src/world/atmosphere.ts` |
+| Le halo lumineux | `src/world/glow.ts` |
 
 Pour ajouter une surprise, écris une fonction `build…` et ajoute une ligne dans la liste `SURPRISES`.
 

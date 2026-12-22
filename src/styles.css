@@ -32,6 +32,7 @@
 *, *::before, *::after { box-sizing: border-box; }
 html, body, #root { height: 100%; margin: 0; }
 body { background: #33206b; }
+:root:has(.quick) body { background: var(--page); }
 h1, h2, h3, p, ul, ol { margin: 0; }
 ul, ol { padding: 0; list-style: none; }
 h1, h2, h3 { line-height: 1.15; }
@@ -42,6 +43,23 @@ img { display: block; max-width: 100%; }
 :focus-visible { outline: 3px solid #1c6fd1; outline-offset: 3px; }
 :root[data-mode="night"] :focus-visible { outline-color: var(--gold); }
 h1:focus { outline: none; }
+
+/* Barres de defilement : une fine pilule doree, sans fleches ni fond gris. */
+:root { --thumb: #d9a441; }
+:root[data-mode="night"]:not(:has(dialog[open])) { --thumb: #7f8fe0; }
+::-webkit-scrollbar { width: 14px; height: 14px; }
+::-webkit-scrollbar-track, ::-webkit-scrollbar-corner { background: transparent; }
+::-webkit-scrollbar-button { display: none; }
+.project-body::-webkit-scrollbar-track, .panel::-webkit-scrollbar-track { margin-bottom: 20px; }
+/* Fiche ouverte : seule sa propre barre reste visible, sans decaler la page. */
+:root:has(dialog[open]) { --thumb: transparent; }
+:root .project { --thumb: #d9a441; }
+:root[data-mode="night"] .project { --thumb: #7f8fe0; }
+::-webkit-scrollbar-thumb { border: 4px solid transparent; border-radius: 99px; background: var(--thumb) content-box; }
+::-webkit-scrollbar-thumb:hover { background-color: var(--gold); }
+@supports not selector(::-webkit-scrollbar) {
+  * { scrollbar-width: thin; scrollbar-color: var(--thumb) transparent; }
+}
 
 /* La luciole remplace le curseur quand il y a une vraie souris. */
 @media (hover: hover) and (pointer: fine) {
@@ -155,10 +173,12 @@ h1:focus { outline: none; }
 
 /* ---------- Fiche projet ---------- */
 
-.project { width: min(860px, calc(100% - 32px)); max-height: calc(100dvh - 48px); padding: 0; border: 0; border-radius: 26px; overflow: auto; }
+.project { width: min(860px, calc(100% - 32px)); max-height: calc(100dvh - 48px); padding: 0; border: 0; border-radius: 26px; overflow: hidden; }
+.project[open] { display: flex; flex-direction: column; }
 .project::backdrop { background: rgb(20 12 45 / 0.6); }
-.project-body { display: flex; flex-direction: column; gap: 16px; padding: 30px; }
-.project header { display: flex; align-items: flex-start; justify-content: space-between; gap: 20px; }
+.project-body { display: flex; flex-direction: column; gap: 16px; min-height: 0; padding: 4px 30px 30px; overflow-y: auto; overscroll-behavior: contain; }
+.project-body > * { flex: none; }
+.project header { display: flex; align-items: flex-start; justify-content: space-between; gap: 20px; padding: 28px 30px 16px; }
 .project h1 { font-size: 32px; }
 .project h2 { margin-top: 6px; font-size: 20px; }
 .project header .button { box-shadow: none; background: var(--softer); }
@@ -191,7 +211,7 @@ h1:focus { outline: none; }
 
 .firefly { position: fixed; inset: 0; width: auto; height: auto; margin: 0; padding: 0; border: 0; background: none; overflow: hidden; pointer-events: none; z-index: 10; display: block; opacity: 0; transition: opacity 300ms; }
 .firefly[data-visible="true"] { opacity: 1; }
-.firefly span { position: absolute; left: 0; top: 0; border-radius: 50%; margin: -5px; background: #ffe48a; }
+.firefly span { will-change: transform; position: absolute; left: 0; top: 0; border-radius: 50%; margin: -5px; background: #ffe48a; }
 .firefly .firefly-body { width: 12px; height: 12px; margin: -6px; background: #fffbe0; box-shadow: 0 0 10px 3px rgb(255 223 112 / 0.85), 0 0 0 1.5px rgb(150 90 0 / 0.35); }
 .firefly .firefly-body::after { content: ""; position: absolute; inset: -72px; border-radius: 50%; background: radial-gradient(circle, rgb(255 214 100 / 0.42), rgb(255 190 70 / 0.16) 32%, transparent 68%); }
 .firefly[data-motion="false"] .firefly-dot { display: none; }
@@ -224,7 +244,8 @@ h1:focus { outline: none; }
   .is-dialogue > h1 { left: 18px; top: -22px; padding: 6px 16px 8px; font-size: 21px; }
   .speech { min-height: 0; font-size: 18px; }
   .answers { gap: 8px; }
-  .project-body { padding: 20px; }
+  .project header { padding: 20px 20px 12px; }
+  .project-body { padding: 2px 20px 20px; }
   .project h1 { font-size: 25px; }
 }
 

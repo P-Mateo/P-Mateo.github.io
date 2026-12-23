@@ -22,14 +22,19 @@ const { lerp, clamp, degToRad, radToDeg } = THREE.MathUtils;
 const ease = (t: number) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
 /** Safari ne connait pas encore les temps morts. */
 const hasIdle = typeof requestIdleCallback === "function";
-const FLIGHT_SECONDS = 1.9;
+const FLIGHT_SECONDS = 1.6;
 const FADE_SECONDS = 1.4;
 
-/** Finesse maximale de l'image au repos, puis pendant un vol (en proportion), selon la puissance de la machine. */
-const LEVELS = [
-  { ratio: 1, flight: 0.45, samples: 2, interval: 30 },
-  { ratio: 1.25, flight: 0.6, samples: 4, interval: 12 },
-  { ratio: 1.6, flight: 0.8, samples: 4, interval: 12 },
+/** Finesse a l'arret. Toujours nette : le decor n'est dessine qu'une fois, cela ne coute presque rien. */
+const STILL = [
+  { ratio: 1.5, interval: 30 },
+  { ratio: 2, interval: 12 },
+];
+/** Finesse pendant un vol, ou tout est redessine. Baisse seulement si la machine ne suit pas. */
+const FLIGHT = [
+  { ratio: 0.8, samples: 0 },
+  { ratio: 1, samples: 2 },
+  { ratio: 1.5, samples: 4 },
 ];
 
 const colors = {
@@ -100,14 +105,17 @@ export class World {
   private fireflyDepth = 40;
   private hovered: IslandId | null = null;
   private drag: { x: number; pan: number; moved: boolean } | null = null;
-  private level: number;
+  private stillLevel: number;
+  private flightLevel: number;
   private readonly speed = { warmup: 30, still: [] as number[], flying: [] as number[] };
   private readonly compact: boolean;
 
   constructor(private readonly canvas: HTMLCanvasElement, private readonly options: Options) {
     this.compact = window.matchMedia("(pointer: coarse)").matches || Math.min(window.innerWidth, window.innerHeight) < 600;
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: "high-performance" });
-    this.level = this.isSoftware() ? 0 : this.compact ? 1 : 2;
+    const software = this.isSoftware();
+    this.stillLevel = software ? 0 : 1;
+    this.flightLevel = software ? 0 : this.compact ? 1 : 2;
     this.screen = new Screen(this.renderer);
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.shadowMap.enabled = true;
@@ -269,14 +277,14 @@ export class World {
       this.surprises.play(id, direction);
       this.surprises.seek(p);
     },
-    stats: () => ({ ...this.renderer.info.render, geometries: this.renderer.info.memory.geometries, quality: this.level }),
+    stats: () => ({ ...this.renderer.info.render, geometries: this.renderer.info.memory.geometries, quality: [this.stillLevel, this.flightLevel], net: this.shown === this.still }),
     solo: (on: boolean) => {
       this.decor.visible = !on;
       this.shown = null;
     },
     keepQuality: () => {
       this.speed.warmup = Infinity;
-      this.setLevel(2);
+      this.setLevels(1, 2);
     },
   };
 
@@ -461,35 +469,38 @@ export class World {
     this.width = Math.max(1, parent.clientWidth);
     this.height = Math.max(1, parent.clientHeight);
     this.goal = this.shotFor(this.view);
-    this.setLevel(this.level);
+    this.setLevels(this.stillLevel, this.flightLevel);
     this.schedule();
   }
 
-  private setLevel(level: number) {
-    this.level = level;
-    const { ratio, flight, samples } = LEVELS[level];
-    const scale = Math.min(window.devicePixelRatio || 1, ratio);
+  private setLevels(still: number, flight: number) {
+    this.stillLevel = still;
+    this.flightLevel = flight;
+    const screen = window.devicePixelRatio || 1;
+    const sharp = Math.min(screen, STILL[still].ratio);
+    const quick = Math.min(sharp, FLIGHT[flight].ratio);
     this.camera.aspect = this.width / this.height;
-    this.renderer.setPixelRatio(scale);
+    this.renderer.setPixelRatio(sharp);
     this.renderer.setSize(this.width, this.height, false);
     this.still?.dispose();
     this.flying?.dispose();
-    this.still = new Photo(this.renderer, samples);
-    this.still.setSize(Math.round(this.width * scale), Math.round(this.height * scale));
-    this.flying = new Photo(this.renderer, 0);
-    this.flying.setSize(Math.round(this.width * scale * flight), Math.round(this.height * scale * flight));
+    this.still = new Photo(this.renderer, 4);
+    this.still.setSize(Math.round(this.width * sharp), Math.round(this.height * sharp));
+    this.flying = new Photo(this.renderer, FLIGHT[flight].samples);
+    this.flying.setSize(Math.round(this.width * quick), Math.round(this.height * quick));
     this.shown = null;
   }
 
-  /** Baisse la finesse si la machine ne suit pas. */
+  /** Allege si la machine ne suit pas : un vol trop lent ne rend jamais l'image a l'arret moins nette. */
   private watchSpeed(milliseconds: number, flying: boolean) {
-    if (this.level === 0 || milliseconds > 400 || this.speed.warmup-- > 0) return;
+    if (milliseconds > 400 || this.speed.warmup-- > 0) return;
     const samples = flying ? this.speed.flying : this.speed.still;
     samples.push(milliseconds);
     if (samples.length < 45) return;
     const average = samples.reduce((a, b) => a + b, 0) / samples.length;
     samples.length = 0;
-    if (average > 25) this.setLevel(this.level - 1);
+    if (flying && average > 34 && this.flightLevel > 0) this.setLevels(this.stillLevel, this.flightLevel - 1);
+    else if (!flying && average > 28 && this.stillLevel > 0) this.setLevels(0, this.flightLevel);
   }
 
   /** Vrai si le point de vue ou la lumiere ont change depuis la derniere image. */
@@ -559,7 +570,7 @@ export class World {
     this.frame = 0;
     const elapsed = this.last ? stamp - this.last : 16;
     // Au repos, inutile de suivre les ecrans a 120 ou 144 images par seconde.
-    if (this.shown === this.still && elapsed >= 0 && elapsed < LEVELS[this.level].interval && this.motion) {
+    if (this.shown === this.still && elapsed >= 0 && elapsed < STILL[this.stillLevel].interval && this.motion) {
       this.schedule();
       return;
     }

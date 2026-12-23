@@ -2,12 +2,12 @@ import * as THREE from "three";
 import type { IslandId } from "../data/islands";
 import { buildArchipelago } from "./archipelago";
 import {
-  createClouds, createFireflies, createHalos, createSky, createWaterMaterials, createWorldMaterial, shared,
+  MOVING, createClouds, createFireflies, createHalos, createSky, createWaterMaterials, createWorldMaterial, shared,
 } from "./atmosphere";
 import { SurpriseDirector } from "./events";
-import { Glow } from "./glow";
 import { bake, collectHalos, collectLamps, disposeTree, prune, resetSeed } from "./kit";
 import { hubView, places } from "./layout";
+import { Photo, Screen } from "./photo";
 
 type Shot = { eye: THREE.Vector3; target: THREE.Vector3; fov: number; shiftX: number; shiftY: number };
 type Options = {
@@ -25,6 +25,13 @@ const hasIdle = typeof requestIdleCallback === "function";
 const FLIGHT_SECONDS = 1.9;
 const FADE_SECONDS = 1.4;
 
+/** Finesse maximale de l'image au repos, puis pendant un vol (en proportion), selon la puissance de la machine. */
+const LEVELS = [
+  { ratio: 1, flight: 0.45, samples: 2, interval: 30 },
+  { ratio: 1.25, flight: 0.6, samples: 4, interval: 12 },
+  { ratio: 1.6, flight: 0.8, samples: 4, interval: 12 },
+];
+
 const colors = {
   sky: ["#dcd0ff", "#8fa2f2"],
   ground: ["#ffa88a", "#2c2a66"],
@@ -38,31 +45,37 @@ const palette = Object.fromEntries(
   Object.entries(colors).map(([key, pair]) => [key, pair.map((c) => new THREE.Color(c))]),
 ) as Record<keyof typeof colors, THREE.Color[]>;
 
-/** Le monde 3D. React lui dit quoi montrer, il s'occupe du reste. */
+/**
+ * Le monde 3D. React lui dit quoi montrer, il s'occupe du reste.
+ *
+ * Pour rester leger, le decor fixe est photographie quand la camera s'arrete.
+ * Ensuite, seuls les objets animes (calque MOVING) sont redessines par-dessus.
+ */
 export class World {
   private readonly renderer: THREE.WebGLRenderer;
   private readonly scene = new THREE.Scene();
   private readonly camera = new THREE.PerspectiveCamera(38, 1, 0.5, 700);
-  private glow: Glow | null = null;
+  private still: Photo | null = null;
+  private flying: Photo | null = null;
+  private readonly screen: Screen;
+  /** Ce que montre la derniere photo : point de vue, cadrage et luminosite. */
+  private readonly pose = new Float64Array(33);
+  private shown: Photo | null = null;
   private readonly hemisphere = new THREE.HemisphereLight();
   private readonly sun = new THREE.DirectionalLight();
   private readonly rim = new THREE.DirectionalLight();
-  private readonly firefly = new THREE.PointLight("#ffd27a", 0, 9, 1.5);
   private readonly fog = new THREE.Fog("#000", 36, 130);
   private readonly clouds: ReturnType<typeof createClouds>;
   private readonly surprises: SurpriseDirector;
   private readonly decor: THREE.Group;
   private readonly movers: { object: THREE.Object3D; motion: string; phase: number; y: number }[] = [];
-  private readonly beams: THREE.Group[] = [];
   private readonly smoke: { mesh: THREE.Mesh; offset: number }[] = [];
   private readonly targets: { id: IslandId; sphere: THREE.Sphere }[] = [];
   private readonly anchors = new Map<string, THREE.Vector3>();
   private readonly labels = new Map<string, { element: HTMLElement; shown: string }>();
   private readonly raycaster = new THREE.Raycaster();
   private readonly pointer = new THREE.Vector2(0, 0);
-  private readonly sway = new THREE.Vector2(0, 0);
   private readonly probe = new THREE.Vector3();
-  private readonly origin = new THREE.Vector2(0, 0);
   private readonly resizeObserver: ResizeObserver;
 
   private view: IslandId | null;
@@ -76,6 +89,7 @@ export class World {
   private wantsNight: boolean;
   private motion: boolean;
   private paused = false;
+  private shadowsReady = false;
   private pan = 0;
   private panGoal = 0;
   private width = 1;
@@ -86,14 +100,15 @@ export class World {
   private fireflyDepth = 40;
   private hovered: IslandId | null = null;
   private drag: { x: number; pan: number; moved: boolean } | null = null;
-  private quality: number;
-  private slow = { frames: 0, total: 0, before: Infinity };
-  private compact: boolean;
+  private level: number;
+  private readonly speed = { warmup: 30, still: [] as number[], flying: [] as number[] };
+  private readonly compact: boolean;
 
   constructor(private readonly canvas: HTMLCanvasElement, private readonly options: Options) {
     this.compact = window.matchMedia("(pointer: coarse)").matches || Math.min(window.innerWidth, window.innerHeight) < 600;
-    this.quality = this.compact ? 1 : 3;
-    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: this.compact, powerPreference: "high-performance" });
+    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: "high-performance" });
+    this.level = this.isSoftware() ? 0 : this.compact ? 1 : 2;
+    this.screen = new Screen(this.renderer);
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFShadowMap;
@@ -127,7 +142,6 @@ export class World {
       if (o.userData.motion) this.movers.push({ object: o, motion: o.userData.motion, phase: this.movers.length * 1.7, y: o.position.y });
     });
     this.addSmoke(world);
-    this.addBeams(world);
     for (const root of [...Object.values(islands).map((i) => i.root), bridges, extras]) bake(root, material, lamps);
     prune(world);
 
@@ -136,8 +150,10 @@ export class World {
     clear.fog = false; // les surprises restent nettes malgre la distance
     this.surprises = new SurpriseDirector(clear);
     this.decor = world;
-    this.scene.add(createSky(), this.clouds.group, createHalos(halos), createFireflies(this.compact ? 45 : 100), this.surprises.root);
+    const fireflies = createFireflies(this.compact ? 45 : 100);
+    this.scene.add(createSky(), this.clouds.group, createHalos(halos), fireflies, this.surprises.root);
     this.scene.fog = this.fog;
+    this.sortLayers(world, water.foam, fireflies);
 
     this.sun.position.set(-22, 26, 17);
     this.sun.castShadow = true;
@@ -146,8 +162,8 @@ export class World {
     this.sun.shadow.bias = -0.0005;
     this.sun.shadow.normalBias = 0.035;
     this.rim.position.set(-6, 7, -30);
-    this.scene.add(this.hemisphere, this.sun, this.rim, this.firefly);
-    this.renderer.shadowMap.needsUpdate = true;
+    this.scene.add(this.hemisphere, this.sun, this.rim);
+    [this.hemisphere, this.sun, this.rim].forEach((light) => light.layers.enableAll());
 
     this.goal = this.now = this.from = this.shotFor(this.view);
     this.freeze();
@@ -163,10 +179,31 @@ export class World {
     this.prepare();
   }
 
+  /** Sans carte graphique, le navigateur calcule tout avec le processeur : on part au plus leger. */
+  private isSoftware() {
+    const gl = this.renderer.getContext();
+    const info = gl.getExtension("WEBGL_debug_renderer_info");
+    return /swiftshader|llvmpipe|software|basic render/i.test(String(gl.getParameter(info ? info.UNMASKED_RENDERER_WEBGL : gl.RENDERER)));
+  }
+
+  /** Range d'un cote le decor fixe, de l'autre ce qui bouge. */
+  private sortLayers(world: THREE.Object3D, foam: THREE.Material, fireflies: THREE.Object3D) {
+    const material = createWorldMaterial();
+    this.movers.forEach(({ object }) =>
+      object.traverse((o) => {
+        o.layers.set(MOVING);
+        if (o instanceof THREE.Mesh) o.material = material;
+      }),
+    );
+    this.smoke.forEach(({ mesh }) => mesh.layers.set(MOVING));
+    world.traverse((o) => o instanceof THREE.Mesh && o.material === foam && o.layers.set(MOVING));
+    fireflies.layers.set(MOVING);
+  }
+
   /** Les objets fixes n'ont plus besoin de recalculer leur position a chaque image. */
   private freeze() {
     this.scene.updateMatrixWorld(true);
-    const moving = new Set<THREE.Object3D>([this.surprises.root, this.firefly, this.clouds.group, ...this.beams]);
+    const moving = new Set<THREE.Object3D>([this.surprises.root]);
     this.movers.forEach(({ object }) => moving.add(object));
     this.smoke.forEach(({ mesh }) => moving.add(mesh));
     this.scene.traverse((o) => (o.matrixAutoUpdate = moving.has(o)));
@@ -232,9 +269,15 @@ export class World {
       this.surprises.play(id, direction);
       this.surprises.seek(p);
     },
-    stats: () => ({ ...this.renderer.info.render, geometries: this.renderer.info.memory.geometries, quality: this.quality }),
-    solo: (on: boolean) => (this.decor.visible = !on),
-    keepQuality: () => (this.slow.frames = -1e9),
+    stats: () => ({ ...this.renderer.info.render, geometries: this.renderer.info.memory.geometries, quality: this.level }),
+    solo: (on: boolean) => {
+      this.decor.visible = !on;
+      this.shown = null;
+    },
+    keepQuality: () => {
+      this.speed.warmup = Infinity;
+      this.setLevel(2);
+    },
   };
 
   dispose() {
@@ -250,7 +293,9 @@ export class World {
     else clearTimeout(this.idle);
     disposeTree(this.scene);
     this.surprises.dispose();
-    this.glow?.dispose();
+    this.still?.dispose();
+    this.flying?.dispose();
+    this.screen.dispose();
     this.renderer.dispose();
     this.renderer.forceContextLoss();
   }
@@ -269,27 +314,6 @@ export class World {
       }
   }
 
-  private addBeams(world: THREE.Object3D) {
-    const sources: THREE.Object3D[] = [];
-    world.traverse((o) => o.userData.beam && sources.push(o));
-    const material = new THREE.ShaderMaterial({
-      transparent: true, depthWrite: false, side: THREE.DoubleSide, blending: THREE.AdditiveBlending,
-      uniforms: { uNight: shared.night },
-      vertexShader: "varying float far; void main(){far=uv.y;gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.);}",
-      fragmentShader: "varying float far; uniform float uNight; void main(){gl_FragColor=vec4(vec3(1.,.82,.45)*pow(far,1.8)*.09*uNight,1.);}",
-    });
-    for (const source of sources) {
-      const beams = new THREE.Group();
-      for (const side of [0, Math.PI]) {
-        const beam = new THREE.Mesh(new THREE.CylinderGeometry(0.25, 2.1, 15, 20, 1, true).translate(0, -7.8, 0).rotateZ(Math.PI / 2 - 0.05), material);
-        beam.rotation.y = side;
-        beams.add(beam);
-      }
-      source.add(beams);
-      this.beams.push(beams);
-    }
-  }
-
   private animate(time: number) {
     for (const { object, motion, phase, y } of this.movers) {
       if (motion === "blades") object.rotation.z = -time * 0.55;
@@ -300,14 +324,12 @@ export class World {
         object.rotation.z = Math.sin(time * 0.45 + phase) * 0.035;
       }
     }
-    for (const beams of this.beams) beams.rotation.y = time * 0.45;
     for (const { mesh, offset } of this.smoke) {
       const p = (time * 0.16 + offset) % 1;
       mesh.position.set(p * 0.75 + Math.sin(p * 5) * 0.06, p * 1.7, 0);
       mesh.scale.setScalar(0.45 + p * 1.5);
       (mesh.material as THREE.MeshBasicMaterial).opacity = Math.sin(p * Math.PI) * lerp(0.5, 0.2, this.night);
     }
-    this.clouds.group.position.x = Math.sin(time * 0.03) * 5;
   }
 
   private applyMood() {
@@ -367,11 +389,8 @@ export class World {
 
     this.panGoal = this.view ? 0 : clamp(this.panGoal, -this.panLimit(), this.panLimit());
     this.pan = this.motion ? lerp(this.pan, this.panGoal, 1 - Math.exp(-delta * 9)) : this.panGoal;
-    const follow = this.motion ? 1 - Math.exp(-delta * 2.5) : 0;
-    this.sway.lerp(this.compact || !this.motion ? this.origin : this.pointer, follow);
-    // Tres leger : si le decor bougeait trop, la souris semblerait plus rapide qu'elle ne l'est.
-    const reach = eye.distanceTo(target) * 0.007;
-    this.camera.position.copy(eye).add(this.probe.set(this.pan + this.sway.x * reach, this.sway.y * reach * 0.6, 0));
+    if (Math.abs(this.pan - this.panGoal) < 0.01) this.pan = this.panGoal;
+    this.camera.position.copy(eye).setX(eye.x + this.pan);
     this.camera.lookAt(this.probe.copy(target).setX(target.x + this.pan));
     this.camera.fov = this.now.fov;
     this.camera.setViewOffset(this.width, this.height, this.now.shiftX * this.width, this.now.shiftY * this.height, this.width, this.height);
@@ -442,45 +461,76 @@ export class World {
     this.width = Math.max(1, parent.clientWidth);
     this.height = Math.max(1, parent.clientHeight);
     this.goal = this.shotFor(this.view);
-    this.applyQuality();
+    this.setLevel(this.level);
     this.schedule();
   }
 
-  /** 3 : tous les effets. 2 : effets en resolution reduite. 1 : rendu direct. 0 : direct et reduit. */
-  private applyQuality() {
-    const ratio = Math.min(window.devicePixelRatio || 1, [0.85, 1.5, 1.1, 1.75][this.quality]);
+  private setLevel(level: number) {
+    this.level = level;
+    const { ratio, flight, samples } = LEVELS[level];
+    const scale = Math.min(window.devicePixelRatio || 1, ratio);
     this.camera.aspect = this.width / this.height;
-    this.renderer.setPixelRatio(ratio);
+    this.renderer.setPixelRatio(scale);
     this.renderer.setSize(this.width, this.height, false);
-    shared.height.value = this.height * ratio;
-    if (this.quality < 2) {
-      this.glow?.dispose();
-      this.glow = null;
-      return;
-    }
-    this.glow ??= new Glow(this.renderer, 4);
-    this.glow.setSize(Math.round(this.width * ratio), Math.round(this.height * ratio));
+    this.still?.dispose();
+    this.flying?.dispose();
+    this.still = new Photo(this.renderer, samples);
+    this.still.setSize(Math.round(this.width * scale), Math.round(this.height * scale));
+    this.flying = new Photo(this.renderer, 0);
+    this.flying.setSize(Math.round(this.width * scale * flight), Math.round(this.height * scale * flight));
+    this.shown = null;
   }
 
-  /** Allege le rendu si la machine peine, et revient en arriere si cela n'apporte rien. */
-  private watchSpeed(milliseconds: number) {
-    if (milliseconds > 400) return;
-    this.slow.frames++;
-    if (this.slow.frames <= 30) return; // mise en route
-    this.slow.total += milliseconds;
-    if (this.slow.frames < 110) return;
-    const average = this.slow.total / 80;
-    const { before } = this.slow;
-    this.slow = { frames: 0, total: 0, before: Infinity };
-    if (average > before * 0.92) {
-      // Meme vitesse en plus leger : l'ecran est limite (economie d'energie), pas la carte graphique.
-      this.quality++;
-      this.slow.frames = -Infinity;
-    } else if (average > 22 && this.quality > 0) {
-      this.quality--;
-      this.slow.before = average;
-    } else return;
-    this.applyQuality();
+  /** Baisse la finesse si la machine ne suit pas. */
+  private watchSpeed(milliseconds: number, flying: boolean) {
+    if (this.level === 0 || milliseconds > 400 || this.speed.warmup-- > 0) return;
+    const samples = flying ? this.speed.flying : this.speed.still;
+    samples.push(milliseconds);
+    if (samples.length < 45) return;
+    const average = samples.reduce((a, b) => a + b, 0) / samples.length;
+    samples.length = 0;
+    if (average > 25) this.setLevel(this.level - 1);
+  }
+
+  /** Vrai si le point de vue ou la lumiere ont change depuis la derniere image. */
+  private hasMoved() {
+    const { pose, camera } = this;
+    let moved = false;
+    const compare = (value: number, i: number) => {
+      if (pose[i] !== value) moved = true;
+      pose[i] = value;
+    };
+    camera.matrixWorld.elements.forEach(compare);
+    camera.projectionMatrix.elements.forEach((value, i) => compare(value, i + 16));
+    compare(this.night, 32);
+    return moved;
+  }
+
+  /** Dessine une image. Renvoie vrai si le decor a du etre entierement redessine. */
+  private draw() {
+    const { renderer, scene, camera } = this;
+    const moved = this.hasMoved();
+    if (!this.shadowsReady) {
+      // Les ombres sont calculees une seule fois, objets animes compris.
+      camera.layers.enableAll();
+      renderer.shadowMap.needsUpdate = true;
+      this.flying!.take(scene, camera, this.night);
+      this.shadowsReady = true;
+    }
+    const flying = moved && this.motion && this.shown !== null;
+    if (flying || moved || this.shown !== this.still) {
+      const photo = flying ? this.flying! : this.still!;
+      camera.layers.set(0);
+      photo.take(scene, camera, this.night);
+      this.shown = photo;
+    }
+    renderer.autoClear = false;
+    this.screen.show(this.shown!, camera);
+    shared.height.value = this.height * renderer.getPixelRatio();
+    camera.layers.set(MOVING);
+    renderer.render(scene, camera);
+    renderer.autoClear = true;
+    return flying;
   }
 
   private updateLabels() {
@@ -508,6 +558,11 @@ export class World {
     if (this.frame === -1) return;
     this.frame = 0;
     const elapsed = this.last ? stamp - this.last : 16;
+    // Au repos, inutile de suivre les ecrans a 120 ou 144 images par seconde.
+    if (this.shown === this.still && elapsed >= 0 && elapsed < LEVELS[this.level].interval && this.motion) {
+      this.schedule();
+      return;
+    }
     this.last = stamp;
     const delta = Math.min(0.1, Math.max(0, elapsed) / 1000);
     if (this.motion) {
@@ -523,16 +578,12 @@ export class World {
     const over = this.pick();
     if (!this.view && !this.compact) this.setHovered(over);
     this.raycaster.ray.at(this.fireflyDepth, this.probe);
-    this.firefly.position.lerp(this.probe, this.motion ? 1 - Math.exp(-delta * 8) : 1);
-    this.firefly.intensity = lerp(2, 15, this.night);
+    this.screen.light.lerp(this.probe, this.motion ? 1 - Math.exp(-delta * 8) : 1);
     if (this.motion) this.surprises.update(delta, this.time, this.camera, this.now.eye.distanceTo(this.now.target), this.night > 0.5);
 
-    if (this.glow) {
-      this.glow.strength = lerp(0.084, 0.16, this.night);
-      this.glow.render(this.scene, this.camera, lerp(0.95, 0.9, this.night));
-    } else this.renderer.render(this.scene, this.camera);
+    const flying = this.draw();
     this.updateLabels();
-    this.watchSpeed(elapsed);
+    this.watchSpeed(elapsed, flying);
     if (this.motion && !this.paused && !document.hidden) this.schedule();
   };
 }

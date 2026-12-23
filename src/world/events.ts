@@ -11,7 +11,7 @@ import {
   PI, add, animated, bake, ball, box, cone, cylinder, disposeTree, extrude, group, mix, paint, rope, torus,
 } from "./kit";
 import { balloon, mushroom } from "./props";
-import { shared } from "./atmosphere";
+import { MOVING, shared } from "./atmosphere";
 
 type Mode = "day" | "night" | "both";
 type Place = { x: number; y: number; depth?: number };
@@ -397,6 +397,7 @@ export class SurpriseDirector {
     let actor = this.actors.get(surprise.id);
     if (!actor) {
       actor = surprise.build(this.material);
+      actor.object.traverse((o) => o.layers.set(MOVING));
       this.actors.set(surprise.id, actor);
     }
     return actor;

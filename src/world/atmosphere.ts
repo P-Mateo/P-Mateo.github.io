@@ -2,6 +2,9 @@
 import * as THREE from "three";
 import { GLOW_RANGE, LAMP_RANGE, ball, pick, range, type Halo } from "./kit";
 
+/** Calque des objets animes, redessines a chaque image. Le reste est photographie. */
+export const MOVING = 1;
+
 export const shared = {
   night: { value: 0 },
   time: { value: 0 },

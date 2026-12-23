@@ -40,10 +40,6 @@ function buildProfil({ water, foam }: WaterMaterials) {
   add(g, ball(0.08), paint("#ffd166", 0.6), 0, 4.92, 0);
   halo(g, 0, 4.06, 0, 5.5, "#ffcf6b", 1.2);
   lampLight(g, 0, 4.3, 0.9, "#ffcf6b", 18, 9);
-  const beam = new THREE.Object3D();
-  beam.position.set(0, 4.06, 0);
-  beam.userData.beam = true;
-  g.add(beam);
 
   path(island, [[-0.95, 0.6], [-0.62, 1.15], [-0.15, 1.6], [0.3, 2.05], [0.5, 2.6], [0.45, 3.15], [0.35, 3.7]]);
   waterfall(island, 2.35, -2.3, 1.75, 0.85, 5.6, water, foam);
